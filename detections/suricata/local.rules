@@ -1,0 +1,9 @@
+# Règle custom Suricata : détection du Kerberoasting (MITRE T1558.003)
+# À placer dans /var/lib/suricata/rules/local.rules (déclaré dans rule-files de suricata.yaml)
+#
+# krb5_msg_type:13          -> TGS-REP : la réponse du DC, qui contient le ticket de service
+# krb5.ticket_encryption    -> le ticket est chiffré avec un algorithme faible (RC4/DES)
+# Se déclenche une fois par ticket délivré : on voit combien de comptes de service sont visés.
+# Sens du flux : DC -> attaquant, l'IP de l'attaquant est donc dans dest_ip.
+
+alert krb5 any any -> any any (msg:"LAB Kerberoasting - ticket de service chiffre en RC4"; krb5_msg_type:13; krb5.ticket_encryption: weak; sid:1000001; rev:2;)

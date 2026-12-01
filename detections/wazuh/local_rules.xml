@@ -1,0 +1,24 @@
+<!--
+  Règle custom Wazuh : détection du Kerberoasting (MITRE T1558.003)
+  À placer dans /var/ossec/etc/rules/local_rules.xml (conteneur wazuh.manager)
+
+  Pourquoi if_sid 60106 ET 92651 :
+  - 60106 ("Windows Logon Success", niveau 3) matche les 4769 réussis
+  - 92651 ("Successful Remote Logon", niveau 0) est un enfant de 60106 qui capte
+    toute authentification venant d'une IPv4 distante et la ramène au niveau 0.
+    Une demande de ticket depuis le réseau (cas du Kerberoasting) s'arrête donc
+    sur 92651 et ne génère aucune alerte avec le ruleset par défaut.
+  Se brancher sur les deux couvre les demandes distantes (92651) et locales (60106).
+-->
+<group name="windows,kerberos,custom,">
+  <rule id="100100" level="12">
+    <if_sid>60106, 92651</if_sid>
+    <field name="win.system.eventID">^4769$</field>
+    <field name="win.eventdata.ticketEncryptionType">^0x17$</field>
+    <field name="win.eventdata.serviceName" type="pcre2" negate="yes">\$$|^krbtgt$</field>
+    <description>Possible Kerberoasting : ticket RC4 demandé pour $(win.eventdata.serviceName) par $(win.eventdata.targetUserName) depuis $(win.eventdata.ipAddress)</description>
+    <mitre>
+      <id>T1558.003</id>
+    </mitre>
+  </rule>
+</group>

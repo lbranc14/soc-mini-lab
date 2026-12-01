@@ -7,8 +7,8 @@ apparus : symptôme, diagnostic, cause racine, correctif.
 ## Sommaire
 
 1. [Splunk refuse de démarrer (license terms)](#1-splunk-refuse-de-démarrer-license-terms)
-2. [Event 4769 introuvable dans Wazuh](#2-event-4769-introuvable-dans-wazuh)
-3. [Événement Wazuh perdu sous charge (eventRecordID)](#3-événement-wazuh-perdu-sous-charge-eventrecordid)
+2. [Kerberoasting invisible dans les alertes Wazuh (règle parente 92651)](#2-kerberoasting-invisible-dans-les-alertes-wazuh-règle-parente-92651)
+3. [Fausse piste : "perte d'events sous charge" (eventRecordID)](#3-fausse-piste--perte-devents-sous-charge-eventrecordid)
 4. [Splunk crash-loop : instructions CPU AVX manquantes](#4-splunk-crash-loop--instructions-cpu-avx-manquantes)
 5. [Suricata ne voit aucun trafic Kerberos](#5-suricata-ne-voit-aucun-trafic-kerberos)
 6. [Dérive d'horloge Kerberos (KRB_AP_ERR_SKEW)](#6-dérive-dhorloge-kerberos-krb_ap_err_skew)
@@ -20,6 +20,10 @@ apparus : symptôme, diagnostic, cause racine, correctif.
 12. [Intégration Wazuh → Shuffle : aucune activité dans integrations.log](#12-intégration-wazuh--shuffle--aucune-activité-dans-integrationslog)
 13. [Wazuh → Shuffle : échec sur le certificat auto-signé de Shuffle](#13-wazuh--shuffle--échec-sur-le-certificat-auto-signé-de-shuffle)
 14. [Mauvais nom d'intégration (custom-shuffle)](#14-mauvais-nom-dintégration-custom-shuffle)
+15. [VM saturée (load average 40) : restes de Shuffle et Swarm](#15-vm-saturée-load-average-40--restes-de-shuffle-et-swarm)
+16. [logall_json non appliqué dans le conteneur Wazuh](#16-logall_json-non-appliqué-dans-le-conteneur-wazuh)
+17. [wazuh-logtest : décodeur `json` au lieu de `windows_eventchannel`](#17-wazuh-logtest--décodeur-json-au-lieu-de-windows_eventchannel)
+18. [Règle Suricata custom ignorée : mot-clé `krb5.msg_type` inconnu](#18-règle-suricata-custom-ignorée--mot-clé-krb5msg_type-inconnu)
 
 ---
 
@@ -40,54 +44,110 @@ environment:
 
 ---
 
-## 2. Event 4769 introuvable dans Wazuh
+## 2. Kerberoasting invisible dans les alertes Wazuh (règle parente 92651)
 
-**Symptôme** : après avoir lancé l'attaque Kerberoasting, aucun event 4769 (demande de
-ticket de service) n'apparaît dans Wazuh, alors que l'audit policy "Kerberos Service
-Ticket Operations" est bien active sur le DC.
+**Symptôme** : l'attaque fonctionne (hash récupéré côté Kali) et l'event 4769 est bien
+présent dans l'Event Viewer du DC, mais aucune alerte Wazuh n'apparaît pour
+`serviceName: test`. Pourtant, d'autres events 4769 (compte machine `WIN-SGUVTVKSIH4$`,
+`krbtgt`, `Administrator`) remontent normalement dans `wazuh-alerts-*`.
+
+<p align="center">
+  <img src="docs/screenshots/09-diagnostic-event4769-windows.png" alt="Event Viewer filtré sur l'event 4769" width="420"/>
+  <img src="docs/screenshots/10-diagnostic-event4769-wazuh.png" alt="Wazuh Discover filtré sur l'event 4769" width="420"/>
+  <br/><sub>394 events 4769 côté Windows, 24 dans les alertes Wazuh, et tous ceux visibles à droite ont <code>ipAddress: ::1</code> (demandes locales du DC)</sub>
+</p>
+
+**Première hypothèse (fausse)** : une perte d'events par l'agent Windows sous rafale.
+Voir le [point 3](#3-fausse-piste--perte-devents-sous-charge-eventrecordid) pour
+comprendre pourquoi ce raisonnement ne tenait pas.
 
 **Diagnostic** :
-- Confirmation côté Windows (Event Viewer) que l'event 4769 est bien généré localement
-- Vérification qu'aucun event avec `serviceName: test` (le SPN ciblé) n'apparaît dans
-  Wazuh (`docker exec ... grep` sur `alerts.json`)
-- Confirmation que d'autres events 4769 "normaux" (comptes machine) arrivent bien
 
-**Cause** : ce symptôme a deux origines distinctes selon le moment où il apparaît
-(voir aussi le point 3 pour la variante sous charge) — ici, une période où l'agent
-Wazuh n'avait tout simplement pas encore resynchronisé son flux après un redémarrage
-de VM.
+1. **Une deuxième source invalide l'hypothèse.** Le Splunk Universal Forwarder, qui lit le
+   même canal Security sur le même DC pendant la même rafale, remonte l'event 4769
+   `test` sans problème. Une limite de lecture de l'eventchannel l'aurait touché aussi.
 
-**Correctif** : relancer l'attaque après avoir confirmé `wazuh-control status` propre
-côté agent et manager.
+<p align="center">
+  <img src="docs/screenshots/11-splunk-event4769-forwarder.png" alt="Event 4769 test reçu dans Splunk" width="550"/>
+  <br/><sub>Le même 4769 (<code>yves@LAB.LOCAL</code>, depuis <code>192.168.171.5</code>) arrive sans problème dans Splunk</sub>
+</p>
+
+2. **L'event arrive bien au manager Wazuh.** Activation temporaire de `logall_json` pour
+   écrire **tous** les events reçus dans `archives.json`, avec ou sans règle :
+   ```bash
+   docker exec single-node-wazuh.manager-1 tail -f /var/ossec/logs/archives/archives.json \
+     | grep --line-buffered '"serviceName":"test"'
+   ```
+   L'event apparaît, décodé par `windows_eventchannel`, avec `ticketEncryptionType: 0x17`
+   et `ipAddress: ::ffff:192.168.171.5`. L'agent ne perd donc rien : c'est le moteur de
+   règles qui ne le fait pas alerter.
+
+3. **Remonter l'arbre des règles.** Recherche des règles qui traitent le 4769, puis de
+   leurs enfants :
+   ```bash
+   docker exec single-node-wazuh.manager-1 grep -rn "4769" /var/ossec/ruleset/rules/
+   docker exec single-node-wazuh.manager-1 grep -rn -B1 -A6 "<if_sid>60106" /var/ossec/ruleset/rules/
+   ```
+   La chaîne suivie par l'event est :
+   - `60103` : audit Windows réussi (niveau 0)
+   - `60106` : "Windows Logon Success", matche 4624 **et 4769**, **niveau 3** (alerte)
+   - `92651` : enfant de 60106, "Successful Remote Logon", **niveau 0**, qui matche dès
+     que `ipAddress` contient une IPv4 autre que 127.0.0.1
+
+   Wazuh retient la règle la plus spécifique qui matche. `::ffff:192.168.171.5` contient
+   une IPv4, donc l'event descend sur 92651 et retombe au niveau 0 : pas d'alerte.
+
+4. **Confirmation par les alertes existantes** : tous les 4769 alertés sont restés sur
+   60106, et aucun ne vient du réseau :
+   ```
+   $ grep '"eventID":"4769"' alerts.json | jq -c '{id: .rule.id, svc: .data.win.eventdata.serviceName}' | sort | uniq -c
+         3 {"id":"60106","svc":"krbtgt"}
+        13 {"id":"60106","svc":"WIN-SGUVTVKSIH4$"}
+   ```
+
+**Cause racine** : un trou de couverture du ruleset par défaut, pas un bug. La règle
+92651 sert de parente silencieuse aux détections de mouvement latéral (dont la 92652,
+pass-the-hash), mais elle a un effet de bord : **toute demande de ticket Kerberos venant
+du réseau est ramenée au niveau 0**. Or le Kerberoasting vient forcément du réseau.
+
+**Correctif** : règle custom `100100` branchée sur 60106 **et** 92651
+([`detections/wazuh/local_rules.xml`](detections/wazuh/local_rules.xml)), qui filtre
+sur le 4769 en RC4 hors comptes machine et `krbtgt`, niveau 12, taguée MITRE
+`T1558.003`. Résultat après une nouvelle attaque :
+```
+{"level":12,"svc":"test","ip":"::ffff:192.168.171.5"}
+{"level":12,"svc":"svc-web","ip":"::ffff:192.168.171.5"}
+{"level":12,"svc":"svc-backup","ip":"::ffff:192.168.171.5"}
+{"level":12,"svc":"svc-sql2","ip":"::ffff:192.168.171.5"}
+```
+
+**Leçon** : quand un event "n'apparaît pas", vérifier séparément les trois étages :
+**collecte** (l'event arrive-t-il ? → `logall_json`), **décodage** (bon décodeur ?) et
+**règles** (quelle règle le prend en dernier, et à quel niveau ?).
 
 ---
 
-## 3. Événement Wazuh perdu sous charge (eventRecordID)
+## 3. Fausse piste : "perte d'events sous charge" (eventRecordID)
 
-**Symptôme** : l'event 4769 précis de l'attaque manque ponctuellement, alors que
-d'autres events 4769 proches dans le temps arrivent normalement.
+**Ce qui avait été conclu au départ** : en observant `alerts.json` en direct pendant
+l'attaque, la séquence des `eventRecordID` présentait des trous (`12359, 12362, 12364`,
+il manquait `12360, 12361, 12363`) pile dans la fenêtre de l'attaque. Conclusion tirée :
+l'agent Windows perd des events sous rafale.
 
-**Diagnostic** :
-- Comparaison des `eventRecordID` générés côté Windows (Event Viewer, onglet Details)
-  avec ceux effectivement reçus par le manager Wazuh (`docker exec ... tail -f` sur
-  `alerts.json` pendant une nouvelle exécution de l'attaque)
-- Un trou numérique apparaît dans la séquence côté Wazuh exactement sur l'ID de
-  l'event de l'attaque
+**Pourquoi c'était faux** :
+- `alerts.json` ne contient **que** les events qui déclenchent une règle de niveau ≥ 3
+  (`log_alert_level`). Un event reçu mais classé au niveau 0 n'y est jamais écrit. Un trou
+  dans la séquence des `eventRecordID` y est donc **normal** et ne prouve aucune perte.
+- La configuration par défaut de l'agent Windows exclut en plus plusieurs event IDs du
+  canal Security (4656, 4658, 4663, 5156...), ce qui crée d'autres trous attendus.
+- Le Splunk Universal Forwarder lit le même canal sans rien perdre.
 
-**Cause racine** : sous forte rafale d'événements simultanés (l'attaque Kerberoasting
-génère plusieurs authentifications/tickets en quelques millisecondes), l'agent Windows
-de Wazuh peut perdre un event précis au lieu de le mettre en file. Ce n'est pas un
-problème de règle ou de configuration : l'event n'atteint simplement jamais le manager.
+**Méthode correcte** : pour savoir si un event est arrivé au manager, regarder
+`archives.json` (`logall_json`), qui contient tout ce qui est reçu, et non `alerts.json`.
+La vraie cause est décrite au [point 2](#2-kerberoasting-invisible-dans-les-alertes-wazuh-règle-parente-92651).
 
-**Correctif / contournement** : pas de fix définitif côté agent dans ce lab — la
-détection reste fiable car Suricata capture la même attaque indépendamment côté
-réseau (voir le README, section Suricata), ce qui illustre justement l'intérêt de ne
-pas dépendre d'une seule source de détection.
-
-**Méthode de diagnostic réutilisable** : comparer le volume (et si possible les ID)
-d'événements entre la source (Event Viewer) et ce qui est effectivement indexé
-(Wazuh Discover) plutôt que de se fier uniquement à "je ne vois rien dans le
-dashboard".
+**Ce que j'en retiens** : une hypothèse cohérente n'est pas une preuve. Il faut savoir
+exactement ce que contient la source qu'on observe avant d'interpréter une absence.
 
 ---
 
@@ -342,3 +402,110 @@ qui n'existe pas, puisque l'intégration native officielle s'appelle simplement
 </integration>
 ```
 confirmé via la documentation officielle Wazuh et des retours d'expérience tiers.
+
+---
+
+## 15. VM saturée (load average 40) : restes de Shuffle et Swarm
+
+**Symptôme** : dashboard Wazuh et session SSH très lents, et `docker compose restart`
+du manager Wazuh qui ne va pas au bout.
+
+**Diagnostic** :
+```bash
+free -h; df -h; uptime; docker stats --no-stream
+```
+- RAM : 4,6 Go disponibles, pas d'OOM, donc ce n'est pas la mémoire
+- `load average: 39.93` pour `nproc` = 8 : le CPU est demandé 5 fois plus qu'il ne peut fournir
+- `docker stats` : `tenzir-node` (moteur de pipelines lancé par Orborus) à plus de 200 %,
+  `shuffle-opensearch` à 86 %, et des dizaines de conteneurs `shuffle-tools_1-2-0.1.xxx`,
+  `.2.xxx`, `.3.xxx` qui tournent sans workflow actif
+
+**Cause racine** : les noms en `.1/.2/.3` sont des **services Docker Swarm à 3 réplicas**.
+Le `docker swarm init` fait pendant le debug du [point 9](#9-shuffle--workflows-bloqués-sur-executing-indéfiniment)
+n'avait jamais été annulé : Swarm relançait ces workers en permanence, même Shuffle
+arrêté. En parallèle, `eve.json` était lu en continu par **deux** outils (Wazuh et
+Splunk), avec beaucoup de bruit (events `flow` et `stats`).
+
+**Correctif** :
+```bash
+cd ~/shuffle-docker/Shuffle && docker compose stop
+docker swarm leave --force
+docker stop tenzir-node && docker update --restart=no tenzir-node
+```
+puis, dans `suricata.yaml`, désactivation des types `flow` et `stats` dans `eve-log`
+(on garde `alert`, `anomaly` et les protocoles AD : `krb5`, `dns`, `ldap`, `smb`, `dcerpc`).
+
+Résultat : load average de **40 à 1,6** en quelques minutes.
+
+**Leçon** : un `docker swarm init` "pour tester" laisse un état persistant. Toujours
+annuler les essais qui n'ont pas résolu le problème.
+
+---
+
+## 16. logall_json non appliqué dans le conteneur Wazuh
+
+**Symptôme** : `/var/ossec/logs/archives/archives.json` n'existe pas après activation
+de `logall_json`.
+
+**Diagnostic** : comparaison de la config côté hôte et côté conteneur :
+```
+$ grep -n "logall" config/wazuh_cluster/wazuh_manager.conf
+5:    <logall>yes</logall>
+6:    <logall_json>no</logall_json>
+$ docker exec single-node-wazuh.manager-1 grep -n "logall" /var/ossec/etc/ossec.conf
+5:    <logall>no</logall>
+6:    <logall_json>no</logall_json>
+```
+
+**Cause** : deux erreurs cumulées. La mauvaise ligne avait été modifiée (`<logall>`
+écrit `archives.log` en texte, c'est `<logall_json>` qui écrit `archives.json`), et le
+conteneur n'avait pas repris le fichier de l'hôte (même cause qu'au
+[point 12](#12-intégration-wazuh--shuffle--aucune-activité-dans-integrationslog)).
+
+**Correctif** : `<logall>no</logall>` + `<logall_json>yes</logall_json>` côté hôte, puis
+`docker compose up -d --force-recreate wazuh.manager`.
+
+**Attention** : recréer le conteneur manager fait perdre le patch SSL du
+[point 13](#13-wazuh--shuffle--échec-sur-le-certificat-auto-signé-de-shuffle), qui doit
+être réappliqué. Et `logall_json` doit être désactivé après le test : `archives.json`
+grossit très vite.
+
+---
+
+## 17. wazuh-logtest : décodeur `json` au lieu de `windows_eventchannel`
+
+**Symptôme** : en passant le `full_log` du 4769 dans `wazuh-logtest` (CLI), puis via
+l'API (`PUT /logtest` avec `log_format: eventchannel`), le résultat est toujours le
+décodeur `json` et la règle générique `1002` ("Unknown problem somewhere in the system").
+
+**Cause** : dans les deux cas, logtest ne reproduit pas la façon dont le manager traite
+un event qui arrive réellement d'un agent Windows. Le vrai event est décodé par
+`windows_eventchannel` (visible dans `archives.json`). La règle 1002 matche simplement
+le mot "failure" dans le texte du message.
+
+**Contournement** : tester les règles Windows sur le vrai pipeline (nouvelle attaque,
+puis `grep` sur `alerts.json`) et lire directement l'arbre des règles dans
+`/var/ossec/ruleset/rules/`.
+
+---
+
+## 18. Règle Suricata custom ignorée : mot-clé `krb5.msg_type` inconnu
+
+**Symptôme** : au démarrage de Suricata :
+```
+E: detect-parse: unknown rule keyword 'krb5.msg_type'.
+E: detect: error parsing signature "alert krb5 any any -> any any (...; krb5.msg_type:12; content:"|02 01 17|"; ...)"
+```
+Le moteur démarre quand même, mais sans la règle.
+
+**Cause** : dans Suricata 8, les *buffers* Kerberos sont passés en notation pointée
+(`krb5.cname`, `krb5.sname`), mais `krb5_msg_type` a gardé son underscore. Par ailleurs,
+`content:"|02 01 17|"` cherchait 3 octets bruts n'importe où dans le paquet, ce qui est
+fragile (faux positifs possibles, cassé au moindre changement d'encodage).
+
+**Correctif** : laisser le parseur Kerberos de Suricata lire le type de chiffrement, et
+se placer sur la réponse du DC (TGS-REP, type 13) plutôt que sur la requête :
+```
+alert krb5 any any -> any any (msg:"LAB Kerberoasting - ticket de service chiffre en RC4"; krb5_msg_type:13; krb5.ticket_encryption: weak; sid:1000001; rev:2;)
+```
+Syntaxe validée avant redémarrage avec `suricata -T -c /etc/suricata/suricata.yaml`.
