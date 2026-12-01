@@ -4,7 +4,7 @@
 
 Lab de détection et de réponse construit de A à Z pour comprendre concrètement comment une attaque Active Directory est vue, corrélée et traitée par une stack SOC complète.
 
-> 📖 Ce README se concentre sur les points les plus intéressants. Le détail complet de **tous** les problèmes rencontrés (18 au total, diagnostic et correctif) est dans [TROUBLESHOOTING.md](TROUBLESHOOTING.md). Les règles de détection écrites pour ce lab (Wazuh, Suricata, SPL) sont dans [detections/](detections/), les fichiers de déploiement (`docker-compose`, config Wazuh/Shuffle, script de patch) dans [docker/](docker/), [config/](config/) et [scripts/](scripts/).
+> 📖 Ce README se concentre sur les points les plus intéressants. Le détail des problèmes les plus instructifs (diagnostic et correctif) est dans [TROUBLESHOOTING.md](TROUBLESHOOTING.md). Les règles de détection écrites pour ce lab (Wazuh, Suricata, SPL) sont dans [detections/](detections/), les fichiers de déploiement (`docker-compose`, config Wazuh/Shuffle, script de patch) dans [docker/](docker/), [config/](config/) et [scripts/](scripts/).
 
 ## Pourquoi ce projet
 
@@ -60,7 +60,7 @@ python3 GetUserSPNs.py lab.local/yves:Azerty1234! -dc-ip 192.168.171.20 -request
 
 ### Détection côté Wazuh (EDR/SIEM)
 - Event Windows **4769** (demande de ticket de service), avec `TicketEncryptionType: 0x17` (RC4 : signal fort de Kerberoasting, les comptes modernes utilisant AES)
-- **Le ruleset par défaut ne le détecte pas** : la règle parente 92651 (niveau 0) absorbe toute authentification venant d'une IP distante (voir [TROUBLESHOOTING.md, point 2](TROUBLESHOOTING.md#2-kerberoasting-invisible-dans-les-alertes-wazuh-règle-parente-92651))
+- **Le ruleset par défaut ne le détecte pas** : la règle parente 92651 (niveau 0) absorbe toute authentification venant d'une IP distante (voir [TROUBLESHOOTING.md, point 1](TROUBLESHOOTING.md#1-kerberoasting-invisible-dans-les-alertes-wazuh-règle-parente-92651))
 - **Règle custom 100100** ([`detections/wazuh/local_rules.xml`](detections/wazuh/local_rules.xml)) : 4769 en RC4, hors comptes machine et `krbtgt`, niveau 12, taguée MITRE `T1558.003`, une alerte par compte de service visé
 - Règle native **92652** (NTLM / possible pass-the-hash) sur le mouvement latéral associé, taguée MITRE `T1550.002`
 
@@ -206,7 +206,7 @@ $ sudo tcpdump -i enp0s8 port 88 -n -v
 ```
 .
 ├── README.md                     # ce fichier
-├── TROUBLESHOOTING.md             # journal complet des 18 problèmes rencontrés
+├── TROUBLESHOOTING.md             # les 9 problèmes les plus instructifs, en détail
 ├── LICENSE
 ├── docker/
 │   ├── splunk/docker-compose.yml       # Splunk 8.2.12, prêt à l'emploi
